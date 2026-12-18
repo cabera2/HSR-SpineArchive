@@ -1,0 +1,555 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Splash Art Spine Viewer</title>
+    <!-- Spine Player는 모델의 버전(4.0~4.3)에 맞춰 스크립트로 동적 로드 -->
+    <link id="player-css" rel="stylesheet">
+
+    <style>
+        body { margin: 0; padding: 0; display: flex; height: 100vh; overflow: hidden; font-family: sans-serif; }
+
+        /* 좌측: 카드 리스트 */
+        #list-container { width: 560px; flex-shrink: 0; background: #f5f5f5; border-right: 1px solid #ccc; display: flex; flex-direction: column; z-index: 10; }
+        #list-header { padding: 15px; background: #e0e0e0; border-bottom: 1px solid #ccc; }
+        #list-header h3 { margin: 0; font-size: 16px; }
+        #list-count { margin-top: 4px; font-size: 12px; color: #555; }
+        /* 한 줄에 3개. 열 수는 grid-template-columns의 repeat(3, ...)로 조절 */
+        #file-list {
+            flex: 1; overflow-y: auto; padding: 10px; gap: 8px;
+            display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-auto-rows: max-content;   /* 행이 카드 높이보다 줄어들어 카드끼리 겹치는 것을 방지 */
+            justify-items: center; align-content: start; align-items: start;
+        }
+        #file-list .msg { grid-column: 1 / -1; }
+
+        .card {
+            width: 100%; box-sizing: border-box; padding: 14px 16px; text-align: left; cursor: pointer;
+            font: inherit; font-size: 14px; color: #222; word-break: break-all;
+            background: #fff; border: 1px solid #d3d3d3; border-radius: 8px;
+            transition: background .12s, border-color .12s;
+        }
+        .card:hover { background: #eef4ff; border-color: #9bbcf2; }
+        .card:focus-visible { outline: 2px solid #007bff; outline-offset: 2px; }
+        .card.active { background: #007bff; border-color: #007bff; color: #fff; font-weight: bold; }
+        /* 썸네일 없는 카드도 썸네일 카드와 같은 높이(188 + 테두리 2)로 맞춰 grid가 흔들리지 않게 함 */
+        .card:not(.has-thumb) { min-height: 190px; display: flex; align-items: center; justify-content: center; text-align: center; }
+
+        /* 썸네일이 있는 카드: 테두리와 이미지 사이 여백 없음 (이미지 160x188) */
+        .card.has-thumb { width: auto; padding: 0; overflow: hidden; line-height: 0; background: #fff; }
+        .card.has-thumb img { display: block; width: 160px; height: 188px; }
+        .card.has-thumb.active { background: #fff; box-shadow: 0 0 0 3px #007bff; }
+
+        /* 우측: 플레이어 영역 */
+        #right-panel { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+
+        /* 상단 컨트롤 바 (애니메이션 & 스킨) */
+        #anim-controls {
+            height: 50px; background: #333; display: flex; align-items: center; padding: 0 20px; gap: 20px;
+            border-bottom: 1px solid #555; box-shadow: 0 2px 5px rgba(0,0,0,0.2); z-index: 5; overflow-x: auto;
+        }
+        .control-group { display: flex; align-items: center; }
+        .control-group label { color: white; margin-right: 8px; font-size: 14px; font-weight: bold; }
+        #ver-info { color: #fc9; font-size: 13px; font-family: monospace; white-space: nowrap; }
+        #anim-info { color: #9fe; font-size: 14px; font-family: monospace; white-space: nowrap; }
+        .control-group select {
+            padding: 5px; font-size: 14px; min-width: 160px; border-radius: 4px; border: 1px solid #ccc;
+        }
+
+        /* 실제 플레이어 */
+        #player-wrapper {
+            flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
+            background-image: linear-gradient(45deg, #2b2b2b 25%, transparent 25%), linear-gradient(-45deg, #2b2b2b 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #2b2b2b 75%), linear-gradient(-45deg, transparent 75%, #2b2b2b 75%);
+            background-size: 20px 20px; background-color: #333;
+        }
+        #player-container { width: 100%; height: 100%; }
+
+        /* 로딩/오류 안내 */
+        #status {
+            position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+            padding: 20px; text-align: center; color: #ddd; font-size: 14px; pointer-events: none; z-index: 3;
+        }
+        #status.show { display: flex; }
+        #status.error { color: #ff9b9b; }
+        .msg { padding: 20px; text-align: center; color: #777; font-size: 13px; }
+
+        @media (max-width: 700px) {
+            body { flex-direction: column; }
+            #list-container { width: 100%; height: 35vh; border-right: none; border-bottom: 1px solid #ccc; }
+            #file-list { grid-template-columns: repeat(auto-fill, 162px); justify-content: center; }
+        }
+    </style>
+</head>
+<body>
+
+<!-- 좌측 패널 -->
+<div id="list-container">
+    <div id="list-header">
+        <h3>Spine 목록</h3>
+        <div id="list-count"></div>
+    </div>
+    <div id="file-list">
+        <div class="msg">목록을 불러오는 중…</div>
+    </div>
+</div>
+
+<!-- 우측 패널 -->
+<div id="right-panel">
+    <div id="anim-controls">
+        <div class="control-group">
+            <label for="skin-select">Skin:</label>
+            <select id="skin-select" disabled>
+                <option>모델 선택 필요</option>
+            </select>
+        </div>
+        <div class="control-group">
+            <label for="anim-select">Animation:</label>
+            <select id="anim-select" disabled>
+                <option>모델 선택 필요</option>
+            </select>
+        </div>
+        <div class="control-group"><span id="anim-info">-</span></div>
+        <div class="control-group"><span id="ver-info">-</span></div>
+    </div>
+
+    <div id="player-wrapper">
+        <div id="player-container"></div>
+        <div id="status"></div>
+    </div>
+</div>
+
+<script>
+    // ===== 설정 =====
+    const CONFIG = {
+        listUrl: './items.json',   // 아이템 목록 json
+        basePath: './spine',       // 아이템 폴더들이 들어있는 상위 경로
+        thumbPath: './thumbnail',  // 카드 이미지 폴더: {thumbPath}/{name}.{확장자}
+        thumbExts: ['png'],        // 앞에서부터 순서대로 찾음 (160x188). 하나도 없으면 이름 텍스트 표시
+    };
+    /*
+      items.json 형식
+      {
+        "items": [
+          { "name": "loading_user" },                        // 폴더명 = 파일명 = name
+          { "name": "event_banner", "file": "banner_v2" }    // 파일명이 다를 때만 file 지정 (확장자 제외)
+        ]
+      }
+      경로 규칙: {basePath}/{name}/{file ?? name}.json | .atlas  (png는 atlas가 참조하는 이름 그대로 같은 폴더)
+    */
+
+    const SUPPORTED_MINORS = ["4.0", "4.1", "4.2", "4.3"];
+    const DEFAULT_MINOR = "4.2";
+    const INFO_FPS = 30;
+
+    const fileListEl = document.getElementById("file-list");
+    const listCountEl = document.getElementById("list-count");
+    const animSelect = document.getElementById("anim-select");
+    const skinSelect = document.getElementById("skin-select");
+    const animInfoEl = document.getElementById("anim-info");
+    const verInfoEl = document.getElementById("ver-info");
+    const statusEl = document.getElementById("status");
+    const playerCss = document.getElementById("player-css");
+
+    let currentPlayer = null;
+    let loadToken = 0;   // 빠르게 연속 클릭했을 때 이전 로드를 무효화
+    let infoRaf = null;
+
+    function setStatus(text, isError = false) {
+        statusEl.textContent = text || "";
+        statusEl.classList.toggle("show", !!text);
+        statusEl.classList.toggle("error", isError);
+    }
+
+    // ---- 1. 목록 불러오기 ----
+    function normalizeItems(data) {
+        const arr = Array.isArray(data) ? data : data?.items;
+        if (!Array.isArray(arr)) throw new Error("items 배열을 찾을 수 없습니다.");
+        return arr
+            .map(it => (typeof it === "string" ? { name: it } : it))
+            .filter(it => it && typeof it.name === "string" && it.name.trim() !== "");
+    }
+
+    function assetUrl(item, ext) {
+        const file = (item.file ?? item.name).replace(/\.(json|atlas)$/i, "");
+        return `${CONFIG.basePath}/${encodeURIComponent(item.name)}/${encodeURIComponent(file)}.${ext}`;
+    }
+
+    async function loadList() {
+        try {
+            const res = await fetch(CONFIG.listUrl, { cache: "no-cache" });
+            if (!res.ok) throw new Error(`${CONFIG.listUrl} (${res.status})`);
+            const items = normalizeItems(await res.json());
+            renderCards(items);
+        } catch (e) {
+            console.error(e);
+            listCountEl.textContent = "";
+            fileListEl.innerHTML = "";
+            const msg = document.createElement("div");
+            msg.className = "msg";
+            msg.textContent = "목록을 불러오지 못했습니다: " + e.message;
+            fileListEl.appendChild(msg);
+        }
+    }
+
+    // 카드에 썸네일 적용: {thumbPath}/{name}.{ext}를 찾아 로드되면 이미지로 교체하고, 없으면 이름 텍스트를 그대로 둔다
+    function attachThumbnail(card, item) {
+        const exts = CONFIG.thumbExts;
+        const tryLoad = (i) => {
+            if (i >= exts.length) return;   // 모두 실패 → 이름 텍스트 유지
+            const img = new Image();
+            img.alt = item.name;
+            img.draggable = false;
+            img.onload = () => {
+                card.textContent = "";
+                card.classList.add("has-thumb");
+                card.appendChild(img);
+            };
+            img.onerror = () => tryLoad(i + 1);
+            img.src = `${CONFIG.thumbPath}/${encodeURIComponent(item.name)}.${exts[i]}`;
+        };
+        tryLoad(0);
+    }
+
+    function renderCards(items) {
+        fileListEl.innerHTML = "";
+        listCountEl.textContent = `${items.length}개`;
+        if (items.length === 0) {
+            fileListEl.innerHTML = "<div class='msg'>목록이 비어 있습니다.</div>";
+            return;
+        }
+        items.forEach(item => {
+            const card = document.createElement("button");
+            card.type = "button";
+            card.className = "card";
+            card.textContent = item.name;   // 썸네일을 찾기 전(또는 없을 때)에는 이름 표시
+            card.title = item.name;
+            attachThumbnail(card, item);
+            card.onclick = () => {
+                fileListEl.querySelectorAll(".card").forEach(c => c.classList.remove("active"));
+                card.classList.add("active");
+                loadSpine(item);
+            };
+            fileListEl.appendChild(card);
+        });
+    }
+
+    // ---- 2. Spine Player 버전별 동적 로드 ----
+    // 버전마다 전역 `spine`을 덮어쓰므로, 로드 직후 각 버전의 객체를 따로 보관해 두고 필요할 때 되돌려 사용
+    const spineLibs = {};   // "4.2" -> spine 객체
+
+    async function ensureSpine(minor) {
+        if (!spineLibs[minor]) {
+            await new Promise((resolve, reject) => {
+                const sc = document.createElement("script");
+                sc.src = `https://unpkg.com/@esotericsoftware/spine-player@${minor}.*/dist/iife/spine-player.js`;
+                sc.onload = resolve;
+                sc.onerror = () => reject(new Error(`Spine Player ${minor} 로드 실패 (인터넷 연결 확인)`));
+                document.head.appendChild(sc);
+            });
+            spineLibs[minor] = window.spine;
+        }
+        window.spine = spineLibs[minor];
+        const cssUrl = `https://unpkg.com/@esotericsoftware/spine-player@${minor}.*/dist/spine-player.css`;
+        if (playerCss.getAttribute("href") !== cssUrl) playerCss.setAttribute("href", cssUrl);
+        return spineLibs[minor];
+    }
+
+    // json의 skeleton.spine ("4.2.43" 등)에서 major.minor 추출 -> 지원 버전으로 매핑
+    function detectMinor(jsonText) {
+        try {
+            const ver = JSON.parse(jsonText)?.skeleton?.spine;
+            const m = /^(\d+)\.(\d+)/.exec(ver || "");
+            if (m) {
+                const minor = `${m[1]}.${m[2]}`;
+                if (SUPPORTED_MINORS.includes(minor)) return { minor, ver };
+                console.warn(`지원하지 않는 Spine 버전(${ver}) → ${DEFAULT_MINOR}로 시도`);
+                return { minor: DEFAULT_MINOR, ver, unsupported: true };
+            }
+        } catch (e) { console.warn("버전 감지 실패", e); }
+        return { minor: DEFAULT_MINOR, ver: null };
+    }
+
+    // 4.2 / 4.3 API 이름 차이 흡수
+    function applySkin(skeleton, skinName) {
+        if (typeof skeleton.setSkinByName === "function") skeleton.setSkinByName(skinName);
+        else skeleton.setSkin(skinName);
+        if (typeof skeleton.setSlotsToSetupPose === "function") skeleton.setSlotsToSetupPose();
+        else skeleton.setupPoseSlots();
+    }
+
+    // 버전별 초기화 차이 보정 (4.0: viewport 없음 / 4.1: viewport가 빈 객체라 자동재생 안 됨)
+    function ensureViewportAndPlay(player) {
+        try {
+            const vp = player.currentViewport;
+            if ((!vp || vp.x === undefined) && typeof player.setViewport === "function") {
+                const entry = getCurrentEntry(player.animationState);
+                if (entry && entry.animation) player.setViewport(entry.animation);
+            }
+            if (typeof player.play === "function") player.play();
+        } catch (e) {
+            console.warn("ensureViewportAndPlay 실패", e);
+        }
+    }
+
+    // ---- 3. 스파인 로드 ----
+    function disposeCurrent() {
+        cancelAnimationFrame(infoRaf);
+        if (currentPlayer) {
+            try { currentPlayer.dispose(); } catch (e) { console.warn(e); }
+            currentPlayer = null;
+        }
+        animInfoEl.textContent = "-";
+        verInfoEl.textContent = "-";
+        animSelect.innerHTML = "<option>Loading...</option>";
+        animSelect.disabled = true;
+        skinSelect.innerHTML = "<option>Loading...</option>";
+        skinSelect.disabled = true;
+    }
+
+    function failLoad(token, message) {
+        if (token !== loadToken) return;
+        console.error(message);
+        animSelect.innerHTML = "<option>Error</option>";
+        skinSelect.innerHTML = "<option>Error</option>";
+        setStatus(message, true);
+    }
+
+    async function loadSpine(item) {
+        const token = ++loadToken;
+        disposeCurrent();
+        setStatus("불러오는 중…");
+
+        const jsonUrl = assetUrl(item, "json");
+        const atlasUrl = assetUrl(item, "atlas");
+
+        // json을 먼저 읽어 Spine 버전을 확인한 뒤 맞는 플레이어를 준비
+        let versionInfo;
+        try {
+            const res = await fetch(jsonUrl);
+            if (!res.ok) throw new Error(`${jsonUrl} (${res.status})`);
+            versionInfo = detectMinor(await res.text());
+            await ensureSpine(versionInfo.minor);
+        } catch (e) {
+            failLoad(token, "파일 준비 실패: " + e.message);
+            return;
+        }
+        if (token !== loadToken) return;   // 그 사이 다른 spine을 클릭했다면 중단
+
+        verInfoEl.textContent = `Spine ${versionInfo.ver ?? "?"} → 플레이어 ${versionInfo.minor}` + (versionInfo.unsupported ? " (미지원 버전)" : "");
+        console.log(`Loading: ${item.name} (player ${versionInfo.minor})`);
+
+        try {
+            currentPlayer = new spine.SpinePlayer("player-container", {
+                jsonUrl: jsonUrl,        // 4.0 ~ 4.2
+                atlasUrl: atlasUrl,
+                skeleton: jsonUrl,       // 4.3
+                atlas: atlasUrl,
+                showControls: true,
+                alpha: true,
+                backgroundColor: "#00000000",
+                premultipliedAlpha: false,
+                success: (player) => {
+                    if (token !== loadToken) { try { player.dispose(); } catch (e) {} return; }
+                    setStatus("");
+                    setupSkinsAndAnimations(player);
+                    ensureViewportAndPlay(player);
+                    enablePanZoom(player);
+                    startInfoLoop(player);
+                },
+                error: (player, msg) => failLoad(token, "로드 실패: " + msg),
+            });
+        } catch (e) {
+            failLoad(token, "플레이어 생성 오류: " + e.message);
+        }
+    }
+
+    // ---- 4. 스킨 및 애니메이션 설정 ----
+    function setupSkinsAndAnimations(player) {
+        const skeletonData = player.skeleton.data;
+        const skins = skeletonData.skins;
+        const animations = skeletonData.animations;
+
+        // 스킨 드롭다운
+        skinSelect.innerHTML = "";
+        if (skins.length > 0) {
+            let targetSkinName = null;
+            skins.forEach(skin => {
+                const option = document.createElement("option");
+                option.value = skin.name;
+                option.textContent = skin.name;
+                skinSelect.appendChild(option);
+                // 'default'가 아닌 스킨이 있으면 우선 사용
+                if (skin.name !== "default" && !targetSkinName) targetSkinName = skin.name;
+            });
+            if (!targetSkinName) targetSkinName = skins[0].name;
+
+            applySkin(player.skeleton, targetSkinName);
+            skinSelect.value = targetSkinName;
+            skinSelect.disabled = false;
+        } else {
+            skinSelect.innerHTML = "<option>스킨 없음</option>";
+        }
+
+        skinSelect.onchange = (e) => {
+            applySkin(player.skeleton, e.target.value);
+            // 현재 애니메이션으로 포즈 갱신
+            const currentAnim = animSelect.value;
+            if (currentAnim) player.animationState.setAnimation(0, currentAnim, true);
+        };
+
+        // 애니메이션 드롭다운
+        animSelect.innerHTML = "";
+        if (animations.length === 0) {
+            animSelect.innerHTML = "<option>애니메이션 없음</option>";
+            return;
+        }
+        animations.forEach(anim => {
+            const option = document.createElement("option");
+            option.value = anim.name;
+            option.textContent = anim.name;
+            animSelect.appendChild(option);
+        });
+        animSelect.disabled = false;
+
+        const firstAnimName = animations[0].name;
+        player.animationState.setAnimation(0, firstAnimName, true);
+        animSelect.value = firstAnimName;
+
+        animSelect.onchange = (e) => {
+            player.animationState.setAnimation(0, e.target.value, true);
+        };
+    }
+
+    // ---- 5. 애니메이션 길이/현재 위치 표시 (30fps 기준 프레임 환산) ----
+    // 4.2 / 4.3 API 차이 흡수: getCurrent(0)이 없으면 tracks[0] 사용
+    function getCurrentEntry(state) {
+        if (typeof state.getCurrent === "function") return state.getCurrent(0);
+        return state.tracks?.[0] ?? null;
+    }
+    // getAnimationTime()이 없으면 trackTime으로 직접 계산 (루프면 나머지 연산)
+    function getEntryTime(entry) {
+        if (typeof entry.getAnimationTime === "function") return entry.getAnimationTime();
+        const dur = entry.animation.duration;
+        const t = entry.trackTime ?? 0;
+        return (entry.loop && dur > 0) ? t % dur : Math.min(t, dur);
+    }
+    function startInfoLoop(player) {
+        cancelAnimationFrame(infoRaf);
+        const tick = () => {
+            if (currentPlayer !== player) return; // 플레이어가 교체/해제되면 중단
+            const entry = getCurrentEntry(player.animationState);
+            if (entry && entry.animation) {
+                const dur = entry.animation.duration;
+                const t = getEntryTime(entry);
+                animInfoEl.textContent =
+                    `${t.toFixed(2)} / ${dur.toFixed(2)}s  (${Math.round(t * INFO_FPS)} / ${Math.round(dur * INFO_FPS)}f @${INFO_FPS}fps)`;
+            } else {
+                animInfoEl.textContent = "-";
+            }
+            infoRaf = requestAnimationFrame(tick);
+        };
+        tick();
+    }
+
+    // ---- 6. 팬/줌 ----
+    // 드래그 직후 발생하는 mouseup/click/touchend가 Spine Player에 도달하지 못하게 차단 (재생/일시정지 토글 방지)
+    // 컨테이너는 모델을 바꿔도 그대로라서 리스너는 한 번만 등록
+    let suppressClick = false;
+    ["click", "mouseup", "touchend"].forEach(type => {
+        document.getElementById("player-container").addEventListener(type, (e) => {
+            if (suppressClick) {
+                e.stopImmediatePropagation();
+                e.preventDefault();
+            }
+        }, true); // capture 단계에서 먼저 가로챔
+    });
+
+    function enablePanZoom(player) {
+        const canvas = player.canvas;
+
+        // 애니메이션 변경 시 객체가 교체될 수 있으니 매번 최신 값을 가져옴
+        const getVp = () => player.currentViewport;
+        if (!getVp()) {
+            console.warn("currentViewport 없음 - 내부 구조가 다릅니다", Object.keys(player));
+            return;
+        }
+        const initial = { ...getVp() };
+
+        // 이전 viewport와 보간(transition)되지 않도록 같이 맞춰줌
+        const sync = () => {
+            const vp = getVp();
+            if (player.previousViewport) Object.assign(player.previousViewport, vp);
+        };
+        const unitPerPx = () => {
+            const vp = getVp();
+            return Math.max(vp.width / canvas.clientWidth, vp.height / canvas.clientHeight);
+        };
+
+        let dragging = false, lastX = 0, lastY = 0, dragDist = 0;
+        const DRAG_THRESHOLD = 4; // px, 이 이상 움직이면 '클릭'이 아닌 '드래그'로 간주
+
+        canvas.addEventListener("pointerdown", (e) => {
+            dragging = true;
+            dragDist = 0;
+            suppressClick = false;
+            lastX = e.clientX; lastY = e.clientY;
+            canvas.setPointerCapture(e.pointerId);
+            canvas.style.cursor = "grabbing";
+        });
+
+        canvas.addEventListener("pointermove", (e) => {
+            if (!dragging) return;
+            dragDist += Math.abs(e.clientX - lastX) + Math.abs(e.clientY - lastY);
+            const vp = getVp(), u = unitPerPx();
+            vp.x -= (e.clientX - lastX) * u;
+            vp.y += (e.clientY - lastY) * u;
+            lastX = e.clientX; lastY = e.clientY;
+            sync();
+        });
+
+        const endDrag = (e) => {
+            dragging = false;
+            suppressClick = dragDist > DRAG_THRESHOLD;
+            canvas.style.cursor = "grab";
+            if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+        };
+        canvas.addEventListener("pointerup", endDrag);
+        canvas.addEventListener("pointercancel", endDrag);
+        canvas.style.cursor = "grab";
+
+        // 커서 위치를 기준으로 줌
+        canvas.addEventListener("wheel", (e) => {
+            e.preventDefault();
+            const vp = getVp();
+            const rect = canvas.getBoundingClientRect();
+            const px = e.clientX - rect.left - rect.width / 2;
+            const py = e.clientY - rect.top - rect.height / 2;
+
+            const u0 = unitPerPx();
+            const worldX = vp.x + vp.width / 2 + px * u0;
+            const worldY = vp.y + vp.height / 2 - py * u0;
+
+            const factor = e.deltaY < 0 ? 0.9 : 1.1;
+            const newW = Math.min(Math.max(vp.width * factor, 20), 20000);
+            const k = newW / vp.width;
+            vp.width *= k;
+            vp.height *= k;
+
+            const u1 = unitPerPx();
+            vp.x = (worldX - px * u1) - vp.width / 2;
+            vp.y = (worldY + py * u1) - vp.height / 2;
+            sync();
+        }, { passive: false });
+
+        // 더블클릭으로 초기 화면 복귀
+        canvas.addEventListener("dblclick", () => {
+            Object.assign(getVp(), initial);
+            sync();
+        });
+    }
+
+    loadList();
+</script>
+</body>
+</html>
